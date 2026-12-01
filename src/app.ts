@@ -1,6 +1,8 @@
 import type { Footnote, LayoutInput, LayoutResult, Paragraph } from './layout';
 import { paginate } from './layout';
 import { parseFootnotes, parseParagraphs } from './parse';
+import { applyImport, planImport, undoImport } from './import';
+import type { ImportRecord } from './import';
 import {
   SAMPLE_FOOTNOTES,
   SAMPLE_OLD_STARTS,
@@ -16,9 +18,20 @@ interface ProofState {
   oldStartsText: string;
   /** 改注前的对照稿 */
   baseline: LayoutResult | null;
+  /** 供稿（别班讲义）正文与脚注原文 */
+  sourceParagraphsText: string;
+  sourceFootnotesText: string;
+  /** 勾选的供稿段下标 */
+  selectedSource: number[];
+  /** 本稿插入点段号 */
+  anchorNumber: string;
+  /** 历次成功摘入记录，栈顶为最近一次 */
+  importStack: ImportRecord[];
+  /** 摘入/撤回操作提示（只在当前会话保留） */
+  importLog: { tone: 'ok' | 'bad' | 'info'; text: string }[];
 }
 
-const STORAGE_KEY = 'proof-paginator-state-v1';
+const STORAGE_KEY = 'proof-paginator-state-v2';
 
 function escapeHtml(value: string): string {
   return value
@@ -36,13 +49,20 @@ function initialState(): ProofState {
     linesPerPage: SAMPLE_PAGE_LINES,
     oldStartsText: SAMPLE_OLD_STARTS,
     baseline: null,
+    sourceParagraphsText: '',
+    sourceFootnotesText: '',
+    selectedSource: [],
+    anchorNumber: '',
+    importStack: [],
+    importLog: [],
   };
 }
 
 function loadState(): ProofState {
+  const fallback = initialState();
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return initialState();
+    if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<ProofState>;
     return {
       paragraphsText:
@@ -56,9 +76,19 @@ function loadState(): ProofState {
       oldStartsText:
         typeof parsed.oldStartsText === 'string' ? parsed.oldStartsText : SAMPLE_OLD_STARTS,
       baseline: null,
+      sourceParagraphsText:
+        typeof parsed.sourceParagraphsText === 'string' ? parsed.sourceParagraphsText : '',
+      sourceFootnotesText:
+        typeof parsed.sourceFootnotesText === 'string' ? parsed.sourceFootnotesText : '',
+      selectedSource: Array.isArray(parsed.selectedSource)
+        ? parsed.selectedSource.filter((n): n is number => typeof n === 'number')
+        : [],
+      anchorNumber: typeof parsed.anchorNumber === 'string' ? parsed.anchorNumber : '',
+      importStack: Array.isArray(parsed.importStack) ? (parsed.importStack as ImportRecord[]) : [],
+      importLog: [],
     };
   } catch {
-    return initialState();
+    return fallback;
   }
 }
 
@@ -73,6 +103,11 @@ function persist(): void {
         footnotesText: state.footnotesText,
         linesPerPage: state.linesPerPage,
         oldStartsText: state.oldStartsText,
+        sourceParagraphsText: state.sourceParagraphsText,
+        sourceFootnotesText: state.sourceFootnotesText,
+        selectedSource: state.selectedSource,
+        anchorNumber: state.anchorNumber,
+        importStack: state.importStack,
       }),
     );
   } catch {
@@ -256,6 +291,161 @@ function footnoteEditor(footnotes: Footnote[]): string {
   </div>`;
 }
 
+/* ------------------------------------------------------------------ 摘入面板 */
+
+/** 渲染期计算预案；插入点缺省时默认本稿第一段 */
+function buildImportPanelPlan() {
+  const draftParagraphs = parseParagraphs(state.paragraphsText);
+  const anchor =
+    state.anchorNumber && draftParagraphs.some((p) => p.number.trim() === state.anchorNumber)
+      ? state.anchorNumber
+      : (draftParagraphs[0]?.number.trim() ?? '');
+  return planImport(
+    state.sourceParagraphsText,
+    state.sourceFootnotesText,
+    state.selectedSource,
+    anchor,
+    draftParagraphs,
+    parseFootnotes(state.footnotesText),
+  );
+}
+
+function renderImportPanel(): string {
+  const plan = buildImportPanelPlan();
+  const candidateHtml =
+    plan.candidates.length === 0
+      ? '<div class="empty">粘贴供稿正文后点「读取供稿」，这里会列出可摘的段。</div>'
+      : `<ul class="pick-list">${plan.candidates
+          .map((c) => {
+            const checked = state.selectedSource.includes(c.index);
+            const missing =
+              c.missingRefs.length > 0
+                ? `<span class="pick-warn">缺注 ${c.missingRefs
+                    .map((m) => escapeHtml(m))
+                    .join('、')}</span>`
+                : '';
+            const preview = c.paragraph.lines
+              .filter((l) => l.trim())
+              .slice(0, 2)
+              .map((l) => escapeHtml(l))
+              .join(' / ');
+            return `<li class="pick-item${checked ? ' picked' : ''}">
+              <label>
+                <input type="checkbox" class="source-pick" data-index="${c.index}" ${
+                  checked ? 'checked' : ''
+                } />
+                <span class="pick-number">供稿 §${escapeHtml(c.sourceNumber)}</span>
+                ${missing}
+                <span class="pick-preview">${preview}</span>
+              </label>
+            </li>`;
+          })
+          .join('')}</ul>`;
+
+  const anchorOptions = plan.anchorNumbers
+    .map(
+      (n) =>
+        `<option value="${escapeHtml(n)}"${
+          n === state.anchorNumber ? ' selected' : ''
+        }>§${escapeHtml(n)} 之前</option>`,
+    )
+    .join('');
+
+  const planDetail =
+    plan.paragraphs.length === 0
+      ? '<div class="plan-empty">勾选供稿段并选择插入点后，这里给出摘入预案。</div>'
+      : `<div class="plan-detail">
+          <div class="plan-row"><strong>摘段落位</strong>
+            <ol>${plan.paragraphs
+              .map(
+                (p) =>
+                  `<li>供稿 §${escapeHtml(p.sourceNumber)} → 本稿新段 §${escapeHtml(
+                    p.targetNumber,
+                  )}，引 ${p.refs.length ? p.refs.map((r) => escapeHtml(r)).join('、') : '（无脚注）'}</li>`,
+              )
+              .join('')}</ol>
+          </div>
+          <div class="plan-row"><strong>脚注处置</strong>
+            <ul>${plan.footnotes
+              .map(
+                (f) =>
+                  `<li class="${f.shared ? 'plan-shared' : 'plan-new'}">${escapeHtml(
+                    f.sourceId,
+                  )} → ${escapeHtml(f.targetId)}${
+                    f.shared ? '（同文共用，不新增）' : '（撞号或新见，另起号新增）'
+                  }</li>`,
+              )
+              .join('')}</ul>
+          </div>
+        </div>`;
+
+  const errorsHtml = plan.errors.length
+    ? `<ul class="plan-errors">${plan.errors
+        .map((e) => `<li>✕ ${escapeHtml(e)}</li>`)
+        .join('')}</ul>`
+    : '';
+  const warnHtml = plan.warnings.length
+    ? `<ul class="plan-warnings">${plan.warnings
+        .map((w) => `<li>⚠ ${escapeHtml(w)}</li>`)
+        .join('')}</ul>`
+    : '';
+
+  const logHtml = state.importLog.length
+    ? `<ul class="import-log">${state.importLog
+        .map((l) => `<li class="log--${l.tone}">${escapeHtml(l.text)}</li>`)
+        .join('')}</ul>`
+    : '';
+
+  return `<section class="import-panel">
+    <div class="editor-head">
+      <h2>别班讲义摘入</h2>
+      <div class="editor-hint">粘贴供稿 → 读取 → 勾选要摘的段并选本稿插入点 → 执行摘入；摘段照供稿顺序插到该段之前。</div>
+    </div>
+    <div class="import-grid">
+      <div class="import-source">
+        <label class="field"><span>供稿正文（同本稿语法）</span>
+          <textarea id="sourceParagraphs" spellcheck="false" aria-label="供稿正文">${escapeHtml(
+            state.sourceParagraphsText,
+          )}</textarea>
+        </label>
+        <label class="field"><span>供稿脚注</span>
+          <textarea id="sourceFootnotes" class="source-notes" spellcheck="false" aria-label="供稿脚注">${escapeHtml(
+            state.sourceFootnotesText,
+          )}</textarea>
+        </label>
+        <div class="import-actions">
+          <button id="loadSource" class="button">读取供稿</button>
+          <button id="doImport" class="button button--primary" ${
+            plan.errors.length ? 'disabled' : ''
+          }>执行摘入</button>
+          <button id="undoImport" class="button" ${
+            state.importStack.length === 0 ? 'disabled' : ''
+          }>撤回上一次摘入（${state.importStack.length}）</button>
+        </div>
+      </div>
+      <div class="import-plan">
+        <label class="field"><span>本稿插入点（摘段插到该段之前）</span>
+          <select id="importAnchor" ${plan.anchorNumbers.length === 0 ? 'disabled' : ''}>
+            ${anchorOptions}
+          </select>
+        </label>
+        ${candidateHtml}
+        ${errorsHtml}
+        ${warnHtml}
+        ${planDetail}
+        ${logHtml}
+      </div>
+    </div>
+  </section>`;
+}
+
+function readImportEditors(): void {
+  const sp = document.querySelector<HTMLTextAreaElement>('#sourceParagraphs');
+  const sf = document.querySelector<HTMLTextAreaElement>('#sourceFootnotes');
+  if (sp) state.sourceParagraphsText = sp.value;
+  if (sf) state.sourceFootnotesText = sf.value;
+}
+
 function render(): void {
   const app = document.querySelector<HTMLDivElement>('#app');
   if (!app) return;
@@ -302,6 +492,8 @@ function render(): void {
       </div>
     </section>
 
+    ${renderImportPanel()}
+
     <section class="result-panel">
       ${renderResult(result, input)}
     </section>
@@ -346,6 +538,12 @@ function bindEvents(): void {
     state.linesPerPage = fresh.linesPerPage;
     state.oldStartsText = fresh.oldStartsText;
     state.baseline = null;
+    state.sourceParagraphsText = fresh.sourceParagraphsText;
+    state.sourceFootnotesText = fresh.sourceFootnotesText;
+    state.selectedSource = fresh.selectedSource;
+    state.anchorNumber = fresh.anchorNumber;
+    state.importStack = fresh.importStack;
+    state.importLog = fresh.importLog;
     persist();
     render();
   });
@@ -358,6 +556,129 @@ function bindEvents(): void {
       render();
     });
   }
+
+  bindImportEvents();
+}
+
+/* ------------------------------------------------------------------ 摘入交互 */
+
+function bindImportEvents(): void {
+  document.querySelector<HTMLButtonElement>('#loadSource')?.addEventListener('click', () => {
+    readImportEditors();
+    state.selectedSource = [];
+    const draft = parseParagraphs(state.paragraphsText);
+    state.anchorNumber = state.anchorNumber || draft[0]?.number.trim() || '';
+    state.importLog = [];
+    persist();
+    render();
+  });
+
+  document.querySelector<HTMLSelectElement>('#importAnchor')?.addEventListener('change', (e) => {
+    readImportEditors();
+    state.anchorNumber = (e.target as HTMLSelectElement).value;
+    persist();
+    render();
+  });
+
+  document.querySelectorAll<HTMLInputElement>('.source-pick').forEach((box) => {
+    box.addEventListener('change', () => {
+      readImportEditors();
+      const index = Number(box.dataset.index);
+      const set = new Set(state.selectedSource);
+      if (box.checked) set.add(index);
+      else set.delete(index);
+      state.selectedSource = [...set].sort((a, b) => a - b);
+      const draft = parseParagraphs(state.paragraphsText);
+      if (!state.anchorNumber) state.anchorNumber = draft[0]?.number.trim() || '';
+      persist();
+      render();
+    });
+  });
+
+  document.querySelector<HTMLButtonElement>('#doImport')?.addEventListener('click', () => {
+    readImportEditors();
+    readEditors();
+    const draftParagraphs = parseParagraphs(state.paragraphsText);
+    const anchor =
+      state.anchorNumber && draftParagraphs.some((p) => p.number.trim() === state.anchorNumber)
+        ? state.anchorNumber
+        : (draftParagraphs[0]?.number.trim() ?? '');
+    const plan = planImport(
+      state.sourceParagraphsText,
+      state.sourceFootnotesText,
+      state.selectedSource,
+      anchor,
+      draftParagraphs,
+      parseFootnotes(state.footnotesText),
+    );
+    if (plan.errors.length > 0) {
+      state.importLog = [{ tone: 'bad', text: plan.errors.join('；') }];
+      render();
+      return;
+    }
+    const applied = applyImport(state.paragraphsText, state.footnotesText, plan);
+    const record: ImportRecord = {
+      id: (state.importStack[state.importStack.length - 1]?.id ?? 0) + 1,
+      createdAt: Date.now(),
+      anchorNumber: plan.anchorNumber,
+      paragraphs: plan.paragraphs,
+      footnotes: plan.footnotes,
+    };
+    state.paragraphsText = applied.paragraphsText;
+    state.footnotesText = applied.footnotesText;
+    state.importStack.push(record);
+    const addedNotes = plan.footnotes.filter((f) => !f.shared).length;
+    const sharedNotes = plan.footnotes.length - addedNotes;
+    state.importLog = [
+      {
+        tone: 'ok',
+        text: `已摘入 ${plan.paragraphs.length} 段（新段号 ${plan.paragraphs
+          .map((p) => `§${p.targetNumber}`)
+          .join('、')}），新增脚注 ${addedNotes} 条${
+          sharedNotes > 0 ? `，同文共用 ${sharedNotes} 条` : ''
+        }，插到 §${plan.anchorNumber} 之前，校样已重排。`,
+      },
+    ];
+    persist();
+    render();
+  });
+
+  document.querySelector<HTMLButtonElement>('#undoImport')?.addEventListener('click', () => {
+    readImportEditors();
+    readEditors();
+    const record = state.importStack[state.importStack.length - 1];
+    if (!record) {
+      state.importLog = [{ tone: 'info', text: '没有可撤回的摘入。' }];
+      render();
+      return;
+    }
+    const { document: nextDoc, result } = undoImport(
+      state.paragraphsText,
+      state.footnotesText,
+      record,
+    );
+    if (!result.ok) {
+      state.importLog = [{ tone: 'bad', text: result.reason ?? '撤回失败，现稿保留。' }];
+      render();
+      return;
+    }
+    state.paragraphsText = nextDoc.paragraphsText;
+    state.footnotesText = nextDoc.footnotesText;
+    state.importStack.pop();
+    const kept = result.keptFootnotes.length
+      ? `；脚注 ${result.keptFootnotes
+          .map((k) => `${k.id}（${k.reason}，保留）`)
+          .join('、')}`
+      : '，当次新增脚注已一并删除';
+    state.importLog = [
+      {
+        tone: 'ok',
+        text: `已撤回第 ${record.id} 次摘入，摘入段已移除、校样已重排${kept}。期间的其他改动照留。`,
+      },
+    ];
+    persist();
+    render();
+  });
 }
 
 render();

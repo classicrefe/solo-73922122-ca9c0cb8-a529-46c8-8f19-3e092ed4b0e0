@@ -117,3 +117,145 @@ describe('校样页面', () => {
     expect(document.querySelector('.warnings')).toBeNull();
   });
 });
+
+describe('别班讲义摘入 / 撤回（页面）', () => {
+  const sourceParagraphs = `## 21 | n1,n8
+供稿第一段，引 n1 与 n8。
+## 22 | n8
+供稿第二段，共引 n8。
+## 23 | ghost
+供稿第三段，引了缺失注。`;
+
+  const sourceFootnotes = `n1 | 别班讲义对活字本的另一种说法。/ 与本稿注文不同，撞号应另起新号。
+n8 | 供稿独有的一条注。`;
+
+  async function prepareImport(): Promise<void> {
+    await mount();
+    document.querySelector<HTMLTextAreaElement>('#sourceParagraphs')!.value = sourceParagraphs;
+    document.querySelector<HTMLTextAreaElement>('#sourceFootnotes')!.value = sourceFootnotes;
+    document.querySelector<HTMLButtonElement>('#loadSource')!.click();
+  }
+
+  it('勾选两段插到 §3 之前：段号续号、撞号另起号、校样重排且可撤回', async () => {
+    await prepareImport();
+    const picks = () => [...document.querySelectorAll<HTMLInputElement>('.source-pick')];
+    expect(picks()).toHaveLength(3);
+    picks()[0].checked = true;
+    picks()[0].dispatchEvent(new Event('change'));
+    picks()[1].checked = true;
+    picks()[1].dispatchEvent(new Event('change'));
+
+    // 预案显示：新段 14、15；n1 与本稿异文撞号 → n8 起新号（n1..n7 已占），n8 新见
+    const detail = document.querySelector('.plan-detail')!.textContent ?? '';
+    expect(detail).toContain('§14');
+    expect(detail).toContain('§15');
+    expect(detail).toContain('n1 → n8');
+    expect(detail).toContain('n8 → n9');
+
+    const anchor = document.querySelector<HTMLSelectElement>('#importAnchor')!;
+    anchor.value = '3';
+    anchor.dispatchEvent(new Event('change'));
+
+    const before = pages().length;
+    document.querySelector<HTMLButtonElement>('#doImport')!.click();
+
+    // 成功提示 + 摘入段落位在 §3 之前：正文区段号顺序含 1、2、14、15、3
+    expect(document.querySelector('.log--ok')?.textContent).toContain('已摘入 2 段');
+    const blockNumbers = [
+      ...document.querySelectorAll<HTMLElement>('.block-number'),
+    ].map((e) => e.textContent);
+    expect(blockNumbers.slice(0, 5)).toEqual(['§1', '§2', '§14', '§15', '§3']);
+    // 脚注表新增 n8、n9
+    const noteStats = document.querySelector('.footnote-stats')?.textContent ?? '';
+    expect(noteStats).toContain('n8');
+    expect(noteStats).toContain('n9');
+    // 校样已重排
+    expect(pages().length).toBeGreaterThanOrEqual(before);
+
+    // 撤回：摘入段与新增注删除，恢复 13 段 7 注
+    document.querySelector<HTMLButtonElement>('#undoImport')!.click();
+    expect(document.querySelector('.log--ok')?.textContent).toContain('已撤回');
+    expect(
+      [...document.querySelectorAll<HTMLElement>('.block-number')].map((e) => e.textContent),
+    ).not.toContain('§14');
+    expect(document.querySelector('.footnote-stats')?.textContent ?? '').not.toContain('n9');
+  });
+
+  it('供稿缺注时整次退回，本稿不变且按钮提示错误', async () => {
+    await prepareImport();
+    const beforeBlocks = document.querySelectorAll('.block-number').length;
+    const picks = () => [...document.querySelectorAll<HTMLInputElement>('.source-pick')];
+    picks()[2].checked = true; // 段 23 引 ghost，供稿没有
+    picks()[2].dispatchEvent(new Event('change'));
+
+    expect(document.querySelector('.plan-errors')?.textContent).toContain('缺失');
+    expect(document.querySelector<HTMLButtonElement>('#doImport')!.disabled).toBe(true);
+    // 强行触发也不会改动
+    document.querySelector<HTMLButtonElement>('#doImport')!.click();
+    expect(document.querySelectorAll('.block-number').length).toBe(beforeBlocks);
+  });
+
+  it('同文共用：供稿 n1 与本稿 n1 逐行同文时不新增脚注', async () => {
+    await mount();
+    const sameText = `## 21 | n1
+供稿引同文 n1 的段。`;
+    const sameNote = `n1 | 活字本指十六世纪欧洲所用的金属活字印刷。 / 此处据旧稿页边补注整理。`;
+    document.querySelector<HTMLTextAreaElement>('#sourceParagraphs')!.value = sameText;
+    document.querySelector<HTMLTextAreaElement>('#sourceFootnotes')!.value = sameNote;
+    document.querySelector<HTMLButtonElement>('#loadSource')!.click();
+    const box = document.querySelector<HTMLInputElement>('.source-pick')!;
+    box.checked = true;
+    box.dispatchEvent(new Event('change'));
+    expect(document.querySelector('.plan-shared')?.textContent).toContain('同文共用');
+    document.querySelector<HTMLButtonElement>('#doImport')!.click();
+    // 脚注表仍只有 n1..n7，没有新增
+    const stats = document.querySelector('.footnote-stats')?.textContent ?? '';
+    expect(stats).not.toContain('n8');
+    expect(stats).toContain('n1');
+  });
+
+  it('摘入后本稿另一段引用了新脚注，撤回时该注保留并说明', async () => {
+    await prepareImport();
+    const picks = () => [...document.querySelectorAll<HTMLInputElement>('.source-pick')];
+    picks()[0].checked = true;
+    picks()[0].dispatchEvent(new Event('change'));
+    document.querySelector<HTMLButtonElement>('#doImport')!.click();
+    // 摘入带来 n8（撞号自 n1）、n9（自 n8）。让本稿原段 §13 改引 n8
+    const body = document.querySelector<HTMLTextAreaElement>('#paragraphs')!;
+    expect(body.value).toContain('## 13\n');
+    body.value = body.value.replace('## 13\n', '## 13 | n8\n');
+    document.querySelector<HTMLButtonElement>('#layout')!.click();
+
+    document.querySelector<HTMLButtonElement>('#undoImport')!.click();
+    const log = document.querySelector('.log--ok')?.textContent ?? '';
+    expect(log).toContain('n8');
+    expect(log).toContain('保留');
+    // n8 仍在脚注表，n9 已删；摘入段 §14 已移除
+    const stats = document.querySelector('.footnote-stats')?.textContent ?? '';
+    expect(stats).toContain('n8');
+    expect(stats).not.toContain('n9');
+    expect(
+      [...document.querySelectorAll<HTMLElement>('.block-number')].map((e) => e.textContent),
+    ).not.toContain('§14');
+  });
+
+  it('摘入段被改动后撤回被拒，提示原因并保留现稿', async () => {
+    await prepareImport();
+    const picks = () => [...document.querySelectorAll<HTMLInputElement>('.source-pick')];
+    picks()[0].checked = true;
+    picks()[0].dispatchEvent(new Event('change'));
+    document.querySelector<HTMLButtonElement>('#doImport')!.click();
+
+    const body = document.querySelector<HTMLTextAreaElement>('#paragraphs')!;
+    body.value = body.value.replace('供稿第一段，引 n1 与 n8。', '被人工改过的摘入段正文。');
+    document.querySelector<HTMLButtonElement>('#layout')!.click();
+
+    document.querySelector<HTMLButtonElement>('#undoImport')!.click();
+    const bad = document.querySelector('.log--bad')?.textContent ?? '';
+    expect(bad).toContain('正文');
+    // 摘入段仍在
+    expect(
+      [...document.querySelectorAll<HTMLElement>('.block-number')].map((e) => e.textContent),
+    ).toContain('§14');
+  });
+});
